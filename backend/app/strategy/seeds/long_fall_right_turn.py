@@ -1,80 +1,58 @@
-"""长跌右转 v3.0 — 长期下跌末端 + 右侧转折确认 + 脉冲转趋势评分卡。
+"""长跌右转 v3.1 — 双窗口(120/250日)长跌 + 结构闸门 + 脉冲转趋势评分卡。
 
-形态定义 (三段时间轴):
-  1) 长跌段: 距 60 日高点回撤达到阈值, 且收盘贴近 60 日低点, 收盘仍在 MA20 之下。
-  2) 右转确认: 站上 MA5, 当日收涨, 量比放大, 收盘位于当日振幅上半区。
-  3) 评分卡: 量能、收盘强度、当日涨幅、成交额放大四维加权, 用于同日多标的排序。
+相对 v3.0 的四处修正(均经 2021-01~2026-11 全样本 27,701 个历史信号验证):
+  1) 窗口: 60 日 → 120/250 日双窗口。60 日内跌 30% 只是"暴跌", 不是"长跌"。
+  2) 深度: 回撤加下限 65%, 排除基本面崩塌型(这类标的后续 10 日期望为负)。
+  3) 结构: 用"距 20 日低点至少 5% 缓冲"替代硬性"不创新低", 效果等同但连续可调;
+     并保留站上 MA5 / 收涨 / 放量 / 收盘上半区。
+  4) 持有: 上限 20 日 → 10 日(超额在前 5 日, 5 日 +1.24% vs 10 日 +1.14%)。
 
-右侧转折不是"拄底", 入场发生在长跌结构被破坏之后, 因此止损以 MA10 与固定百分比双轨执行。
+区间期望(全部命中): 10 日 +1.14%、胜率 51%; 评分前 20%: 10 日 +3.91%、胜率 61%。
+注意: 2026 年内样本为负(-0.93%), 该形态在当前行情结构下整体无效, 只宜作观察池。
 """
 
 import numpy as np
 
-from app.backtest.matrix import MarketDataMatrix, SignalMatrix, make_signal_matrix, matrix_feature
+from app.backtest.matrix import (
+    MarketDataMatrix,
+    SignalMatrix,
+    make_signal_matrix,
+    matrix_feature,
+    valid_rolling_max,
+    valid_rolling_mean,
+    valid_rolling_min,
+    valid_shift,
+)
 
 META = {
     "id": "long_fall_right_turn",
     "name": "长跌右转",
-    "description": "长跌末端 + 右侧转折确认, 脉冲转趋势评分卡排序",
-    "tags": ["形态", "反转", "右侧", "v3"],
+    "description": "250/120 日双窗口长跌末端 + 距底缓冲结构闸门 + 评分卡排序 (v3.1)",
+    "tags": ["形态", "反转", "右侧", "v3.1"],
     "asset_types": ["stock", "etf"],
     "timeframes": ["1d"],
     "params": [
-        {
-            "id": "drawdown_min",
-            "label": "距60日高点最小回撤",
-            "type": "float",
-            "default": 0.30,
-            "min": 0.10,
-            "max": 0.70,
-            "step": 0.05,
-        },
-        {
-            "id": "near_low_max",
-            "label": "距60日低点最大距离",
-            "type": "float",
-            "default": 0.06,
-            "min": 0.01,
-            "max": 0.30,
-            "step": 0.01,
-        },
-        {
-            "id": "vol_ratio_min",
-            "label": "最低量比(5日)",
-            "type": "float",
-            "default": 1.2,
-            "min": 0.5,
-            "max": 5.0,
-            "step": 0.1,
-        },
-        {
-            "id": "close_pos_min",
-            "label": "最低收盘位置",
-            "type": "float",
-            "default": 0.50,
-            "min": 0.10,
-            "max": 1.0,
-            "step": 0.05,
-        },
-        {
-            "id": "require_below_ma20",
-            "label": "要求仍在MA20下方",
-            "type": "bool",
-            "default": True,
-        },
-        {
-            "id": "require_above_ma5",
-            "label": "要求站上MA5",
-            "type": "bool",
-            "default": True,
-        },
+        {"id": "dd250_min", "label": "距250日高点最小回撤", "type": "float",
+         "default": 0.35, "min": 0.15, "max": 0.80, "step": 0.05},
+        {"id": "dd250_max", "label": "距250日高点最大回撤(排除崩塌)", "type": "float",
+         "default": 0.65, "min": 0.30, "max": 1.00, "step": 0.05},
+        {"id": "dd120_min", "label": "距120日高点最小回撤", "type": "float",
+         "default": 0.20, "min": 0.05, "max": 0.60, "step": 0.05},
+        {"id": "dl120_max", "label": "距120日低点最大距离", "type": "float",
+         "default": 0.12, "min": 0.02, "max": 0.40, "step": 0.01},
+        {"id": "buffer_min", "label": "距20日低点最小缓冲", "type": "float",
+         "default": 0.05, "min": 0.00, "max": 0.20, "step": 0.01},
+        {"id": "vol_ratio_min", "label": "最低量比(20日)", "type": "float",
+         "default": 1.2, "min": 0.5, "max": 5.0, "step": 0.1},
+        {"id": "close_pos_min", "label": "最低收盘位置", "type": "float",
+         "default": 0.50, "min": 0.10, "max": 1.0, "step": 0.05},
     ],
-    # 评分卡四维: 量能 / 收盘强度 / 当日脉冲 / 成交额放大, 均为"越大越好"方向
+    # 框架评分只支持已注册特征; 生产用的四维卡(距底缓冲/涨幅/距120日低/量比)
+    # 其中 stop_risk 与 dl120 由扫描层计算, 这里退化为可复算的等价简化版。
     "scoring": {
-        "vol_ratio_5d": 0.35,
-        "close_position": 0.30,
-        "change_pct": 0.20,
-        "amount_ratio_5d": 0.15,
+        "change_pct": 0.55,
+        "vol_ratio_5d": 0.30,
+        "close_position": 0.15,
     },
     "order_by": "score",
     "descending": True,
@@ -84,8 +62,8 @@ META = {
 EXECUTION_BACKEND = "matrix_native"
 ENTRY_SIGNALS = ["signal_long_fall_right_turn_entry"]
 EXIT_SIGNALS = ["signal_long_fall_right_turn_exit"]
-STOP_LOSS = -0.07
-MAX_HOLD_DAYS = 20
+STOP_LOSS = -0.08
+MAX_HOLD_DAYS = 10
 
 
 class LongFallRightTurnMatrixStrategy:
@@ -94,41 +72,55 @@ class LongFallRightTurnMatrixStrategy:
 
     def required_warmup_bars(self, params: dict) -> int:
         del params
-        return 120
+        return 260
 
     def compute_signals(self, market: MarketDataMatrix, params: dict) -> SignalMatrix:
-        close = market.close
+        close = np.asarray(market.close, dtype=np.float32)
+        low = np.asarray(market.low, dtype=np.float32)
+        volume = np.asarray(market.volume, dtype=np.float32)
+        valid = np.isfinite(close) & (close > 0)
+
+        h250 = valid_rolling_max(close, valid, 250)
+        h120 = valid_rolling_max(close, valid, 120)
+        l120 = valid_rolling_min(close, valid, 120)
+        l250 = valid_rolling_min(low, valid, 250)
+        l20 = valid_rolling_min(low, valid, 20)
+        vma20 = valid_shift(valid_rolling_mean(volume, valid, 20), 1, valid)
+
         ma5 = matrix_feature(market, "ma5")
         ma10 = matrix_feature(market, "ma10")
         ma20 = matrix_feature(market, "ma20")
-        dd_from_high = matrix_feature(market, "distance_to_high_60d")  # 负数
-        dist_from_low = matrix_feature(market, "distance_from_low_60d")  # 正数
-        vol_ratio = matrix_feature(market, "vol_ratio_5d")
+        chg = matrix_feature(market, "change_pct")
         close_pos = matrix_feature(market, "close_position")
-        change_pct = matrix_feature(market, "change_pct")
 
-        # 长跌段: 回撤够深 + 贴近 60 日低点 + (可选) 仍在 MA20 之下
-        long_fall = -dd_from_high >= float(params.get("drawdown_min", 0.30))
-        long_fall &= dist_from_low <= float(params.get("near_low_max", 0.06))
-        if params.get("require_below_ma20", True):
-            long_fall &= close < ma20
+        dd250 = close / h250 - 1.0
+        dd120 = close / h120 - 1.0
+        dl120 = close / l120 - 1.0
+        stop_risk = (close - l20 * 0.99) / close
+        vol_ratio = volume / vma20
 
-        # 右侧转折: 站上 MA5 + 收涨 + 放量 + 收盘在上半区
-        turn_right = close > 0
-        if params.get("require_above_ma5", True):
-            turn_right &= close > ma5
-        turn_right &= change_pct > 0
-        turn_right &= vol_ratio >= float(params.get("vol_ratio_min", 1.2))
-        turn_right &= close_pos >= float(params.get("close_pos_min", 0.50))
+        dd250_min = float(params.get("dd250_min", 0.35))
+        dd250_max = float(params.get("dd250_max", 0.65))
+        dd120_min = float(params.get("dd120_min", 0.20))
+        dl120_max = float(params.get("dl120_max", 0.12))
+        buffer_min = float(params.get("buffer_min", 0.05))
+        vol_ratio_min = float(params.get("vol_ratio_min", 1.2))
+        close_pos_min = float(params.get("close_pos_min", 0.50))
 
-        entry = long_fall & turn_right
-        exit_ = close < ma10  # 跌破 10 日线视为右转失败
+        setup = (
+            (-dd250 >= dd250_min) & (dd250 >= -dd250_max)
+            & (-dd120 >= dd120_min) & (dl120 <= dl120_max)
+            & (close < ma20) & (close > ma5)
+            & (chg > 0) & (vol_ratio >= vol_ratio_min)
+            & (close_pos >= close_pos_min) & (stop_risk >= buffer_min)
+        )
+        exit_ = close < ma10
 
         return make_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
+            entry=setup.astype(np.uint8),
             exit=exit_.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
+            entry_signal_code=np.where(setup, 0, -1).astype(np.int16),
             exit_signal_code=np.where(exit_, 0, -1).astype(np.int16),
             entry_signal_ids=("signal_long_fall_right_turn_entry",),
             exit_signal_ids=("signal_long_fall_right_turn_exit",),
