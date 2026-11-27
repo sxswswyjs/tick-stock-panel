@@ -214,6 +214,64 @@ class FuyaoClient(FuyaoHistoryClient):
             params["date"] = date
         return self._get("/api/a-share/auction/short-term-benchmark", params)
 
+    def auction_snapshot(self, thscodes: list[str], stage: str = "final") -> dict:
+        """集合竞价快照 (单次最多一批 thscode)。
+
+        返回 data 原始容器: {timestamp, auction_phase, data_status, total, item[]}。
+        item 关键字段: auction_price / auction_pct / auction_volume(手) /
+        auction_unmatched(未匹配量, 正=买方剩余) / auction_volume_ratio /
+        auction_yesterday_ratio_pct / pre_close_price / open_price / last_price。
+        stage: live(竞价进行中) 或 final(终态)。终态未生成时 data_status 非 ready。
+        """
+        codes = ",".join(dict.fromkeys(thscodes))
+        return self._get(
+            "/api/a-share/auction/snapshot",
+            {"thscodes": codes, "stage": stage},
+        )
+
+    def limit_pool(
+        self,
+        kind: str = "up",
+        *,
+        date_ms: int | None = None,
+        page: int = 1,
+        size: int = 50,
+        sort_field: str = "limit_up_time",
+        sort_dir: str = "desc",
+    ) -> dict:
+        """涨跌停/烽板股票池。kind: up | down | break。
+
+        返回 data 原始容器: {timestamp, pagination{page,size,pages,total}, item[]}。
+        涨停行关键字段: limit_up_time / limit_up_reason / continue_day_cnt /
+        continue_day_text / seal_money / max_seal_money / open_times(烽板次数) /
+        is_st / is_new。
+        date_ms 为交易日上海零点毫秒戳, 省略时服务端取当前自然日 (非交易日返回空池)。
+        """
+        endpoint = {
+            "up": "limit-up-pool",
+            "down": "limit-down-pool",
+            "break": "limit-break-pool",
+        }[kind]
+        params: dict = {"page": page, "size": size}
+        if kind != "down":
+            params["sort_field"] = sort_field
+            params["sort_dir"] = sort_dir
+        if date_ms is not None:
+            params["date_ms"] = int(date_ms)
+        return self._get(f"/api/a-share/special-data/{endpoint}", params)
+
+    def limit_up_pool(self, **kwargs) -> dict:
+        """涨停池 (limit_pool(kind="up") 的语义别名)。"""
+        return self.limit_pool("up", **kwargs)
+
+    def limit_up_ladder(self) -> dict:
+        """连板天梯 — 近 30 个交易日的连板梯队矩阵。
+
+        返回 data 原始容器: {timestamp, window{length,date_list[],board_caps{}}, item[]}。
+        board_caps 例: {two_board:4, three_board:4, ..., seven_over:1}。
+        """
+        return self._get("/api/a-share/special-data/limit-up-ladder", {})
+
     # ---- 市场 dump ----
     def dump_download_url(self, dump_kind: str) -> dict:
         """获取 dump 预签名下载信息(约 300s 有效)。
